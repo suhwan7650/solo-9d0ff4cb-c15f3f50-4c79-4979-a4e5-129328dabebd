@@ -375,8 +375,11 @@ async function runQuery(name, type, { silent = false } = {}) {
 function burstRowHtml(i, r) {
   const src = SRC_META[r.served_from] || { label: r.served_from, cls: "badge-src" };
   let rcodeCell;
-  if (!r.ok) rcodeCell = `<span class="badge badge-rcode-fail">${esc(r.error?.type || "fail")}</span>`;
-  else if (r.rcode === 3) rcodeCell = `<span class="badge badge-rcode-nx">NXDOMAIN</span>`;
+  if (!r.ok) {
+    const e = r.error || {};
+    rcodeCell = `<span class="badge badge-rcode-fail">${esc(e.type || "fail")}</span>
+      <div class="hint-inline" style="margin-top:3px">${esc(e.message || "未知错误")}</div>`;
+  } else if (r.rcode === 3) rcodeCell = `<span class="badge badge-rcode-nx">NXDOMAIN</span>`;
   else if (r.answers.length === 0) rcodeCell = `<span class="badge badge-rcode-nodata">NODATA</span>`;
   else rcodeCell = `<span class="badge badge-rcode-ok">${r.answers.length} 条</span>`;
   const rem = r.remaining_ms == null ? "—" : `${(r.remaining_ms / 1000).toFixed(2)}s`;
@@ -391,6 +394,16 @@ function burstRowHtml(i, r) {
   </tr>`;
 }
 
+// 本批实际用过的不同回源：按每笔回源的唯一 id 去重。
+// 缓存命中没有 id；其它标签页/批次的回源 id 不在本批结果里。
+function batchAttemptIds(results) {
+  return [...new Set(
+    results
+      .map((r) => r.upstream_attempt_id)
+      .filter((id) => Number.isInteger(id))
+  )];
+}
+
 async function runBurst(n, opts = {}) {
   const name = ($("#q-name").value || "").trim();
   const type = currentType;
@@ -400,9 +413,6 @@ async function runBurst(n, opts = {}) {
   setBusy(true, `并发 ${n} 次 ${name} ${type}`);
 
   try {
-    let before = 0;
-    try { before = (await api("/api/stats")).stats.upstream_attempts; } catch { /* ignore */ }
-
     const started = performance.now();
     const settled = await Promise.allSettled(
       Array.from({ length: n }, () =>
@@ -412,45 +422,58 @@ async function runBurst(n, opts = {}) {
   const results = settled.map((s) => s.status === "fulfilled" ? s.value : {
     ok: false, name, qtype: type, served_from: "local-validation",
     error: { type: "http", message: s.reason?.message || "请求失败" },
-    elapsed_ms: 0, upstream_ms: 0, upstream_count: 0, upstream_invoked: false,
-    coalesced: false, rcode: null, answers: [], negative: false,
-    negative_scope: null, remaining_ms: null, ttl_original_s: null,
+    elapsed_ms: 0, upstream_ms: 0, upstream_count: 0, upstream_attempt_id: null,
+    upstream_invoked: false, coalesced: false, rcode: null, answers: [],
+    negative: false, negative_scope: null, remaining_ms: null, ttl_original_s: null,
   });
 
+  const ids = batchAttemptIds(results);
+  const delta = ids.length;  // 每笔回源只算一次，与本批结果一一对应
   const invoked = results.filter((r) => r.upstream_invoked).length;
   const coalesced = results.filter((r) => r.coalesced).length;
   const failed = results.filter((r) => !r.ok).length;
-  const maxCount = Math.max(...results.map((r) => r.upstream_count || 0), before);
-  const delta = Math.max(0, maxCount - before);
+  const viaCache = results.filter((r) => r.served_from === "cache").length;
   const singleFlight = delta === 1 && n >= 2 && failed === 0;
 
   // 主结果卡展示其中一个成功应答（优先 leader）
   const leader = results.find((r) => r.upstream_invoked) || results[0];
   renderResults([leader]);
 
+  let verdict;
+  if (delta === 0) {
+    verdict = viaCache === n
+      ? "ℹ️ 全部命中缓存，本批零回源"
+      : "⚠️ 本批未记录到回源（请检查请求是否失败）";
+  } else if (delta === 1 && singleFlight) {
+    verdict = "✅ 同名同类并发未命中只回源一次（本批用到 1 笔回源）";
+  } else {
+    verdict = `⚠️ 本批用到 ${delta} 笔不同回源（可能请求未完全同时到达或发生了失败重试）`;
+  }
+
   $("#burst-area").innerHTML = `
     <div class="burst-summary">
       <span>并发 <span class="big">${n}</span> 次（浏览器真实 HTTP 并发，总墙钟 ${fmtMs(wallMs)}）</span>
-      <span>回源增量 Δ = <span class="big">${delta}</span></span>
+      <span>本批回源 Δ = <span class="big">${delta}</span></span>
       <span>leader 回源 <span class="big">${invoked}</span></span>
       <span>合并 <span class="big">${coalesced}</span></span>
       <span>失败 <span class="big">${failed}</span></span>
-      <span>${singleFlight ? "✅ 同名同类并发未命中只回源一次" : (delta === 0 ? "ℹ️ 全部命中缓存，零回源" : "⚠️ 回源次数多于 1（可能请求未完全同时到达或发生了失败重试）")}</span>
+      <span>${verdict}</span>
     </div>
     <div class="table-wrap" style="margin-top:10px">
       <table class="grid">
-        <thead><tr><th>#</th><th>结果</th><th>来源</th><th>总耗时</th><th>回源耗时</th><th>负缓存剩余</th><th>回源计数</th></tr></thead>
+        <thead><tr><th>#</th><th>结果 / 错误</th><th>来源</th><th>总耗时</th><th>回源耗时</th><th>缓存剩余</th><th>累计回源</th></tr></thead>
         <tbody>${results.map((r, i) => burstRowHtml(i, r)).join("")}</tbody>
       </table>
-    </div>`;
+    </div>
+    <div class="hint-inline" style="margin-top:6px">本批回源 id：${ids.length ? ids.map((id) => `#${id}`).join("、") : "无"}（按唯一 id 去重；在途合并与超时失败也会计入，缓存命中与其它批次不计）</div>`;
 
   refreshStats();
   if (opts.wizard) setWizardStatus(
-    `步骤 3 完成：${n} 个并发请求，回源增量 Δ=${delta}（leader ${invoked}、合并 ${coalesced}、失败 ${failed}）。` +
+    `步骤 3 完成：${n} 个并发请求，本批回源 Δ=${delta}（leader ${invoked}、合并 ${coalesced}、失败 ${failed}）。` +
     (singleFlight ? " 单飞验证通过：只回源一次。" : ""),
     singleFlight ? "ok" : "info"
   );
-  return { results, delta, invoked, coalesced, failed };
+  return { results, delta, ids, invoked, coalesced, failed };
   } finally {
     setBusy(false);
   }

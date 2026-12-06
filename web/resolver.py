@@ -65,13 +65,20 @@ class Entry:
 
 
 class _Flight:
-    """同一 (name, qtype) 的在途回源。"""
+    """同一 (name, qtype) 的在途回源。
 
-    __slots__ = ("event", "error")
+    attempt_id 是这次真实回源的唯一标识：leader 发起 DNS 时分配，
+    leader 结果与所有等待（合并）该 flight 的请求都携带同一个 id。
+    批次汇总按 id 去重即可得到“本批实际用过的不同回源”，
+    不受其它标签页/批次以及累计计数重置的影响。
+    """
+
+    __slots__ = ("event", "error", "attempt_id")
 
     def __init__(self) -> None:
         self.event = threading.Event()
         self.error: dict | None = None
+        self.attempt_id: int | None = None
 
 
 class Resolver:
@@ -96,6 +103,10 @@ class Resolver:
         self.upstream_attempts = 0
         self.upstream_success = 0
         self.upstream_failures = 0
+        # 真实回源的单调序号：每个 leader 回源分配一个，add/clear/reset 都不会复用。
+        # 响应里的 upstream_attempt_id 用它标记“这一笔回源”，批次汇总据此去重；
+        # 它不代表累计次数，因此重置统计不会影响“本批用了哪些回源”的判断。
+        self._next_attempt_id = 0
 
         self._log: deque[dict] = deque(maxlen=log_capacity)
         self._log_seq = 0
@@ -259,7 +270,8 @@ class Resolver:
     def _entry_payload(self, entry: Entry, name: str, qtype: str,
                        served_from: str, started_perf: float,
                        upstream_ms: float | None = None,
-                       upstream_count: int | None = None) -> dict[str, Any]:
+                       upstream_count: int | None = None,
+                       attempt_id: int | None = None) -> dict[str, Any]:
         elapsed_ms = (time.perf_counter() - started_perf) * 1000.0
         is_negative = entry.kind.startswith("neg")
         return {
@@ -278,6 +290,7 @@ class Resolver:
             "elapsed_ms": round(elapsed_ms, 2),
             "upstream_ms": round(upstream_ms, 2) if upstream_ms is not None else 0.0,
             "upstream_count": self.upstream_attempts if upstream_count is None else upstream_count,
+            "upstream_attempt_id": attempt_id,
             "upstream_invoked": served_from == SRC_UPSTREAM,
             "coalesced": served_from in (SRC_COALESCED, SRC_COALESCED_FAILED),
             "error": None,
@@ -285,7 +298,8 @@ class Resolver:
 
     def _failure_payload(self, name: str, qtype: str, served_from: str,
                         started_perf: float, error: dict,
-                        upstream_ms: float = 0.0) -> dict[str, Any]:
+                        upstream_ms: float = 0.0,
+                        attempt_id: int | None = None) -> dict[str, Any]:
         return {
             "ok": False,
             "name": name,
@@ -302,6 +316,7 @@ class Resolver:
             "elapsed_ms": round((time.perf_counter() - started_perf) * 1000.0, 2),
             "upstream_ms": round(upstream_ms, 2),
             "upstream_count": self.upstream_attempts,
+            "upstream_attempt_id": attempt_id,
             "upstream_invoked": served_from == SRC_UPSTREAM_FAILED,
             "coalesced": served_from == SRC_COALESCED_FAILED,
             "error": error,
@@ -318,7 +333,7 @@ class Resolver:
                 "served_from": "local-validation", "cache_kind": None,
                 "negative": False, "negative_scope": None,
                 "ttl_original_s": None, "remaining_ms": None, "elapsed_ms": 0.0,
-                "upstream_ms": 0.0, "upstream_count": self.upstream_attempts,
+                "upstream_ms": 0.0, "upstream_count": self.upstream_attempts, "upstream_attempt_id": None,
                 "upstream_invoked": False, "coalesced": False,
                 "error": {"type": "bad_qtype", "message": f"仅支持 A/AAAA，收到 {raw_qtype!r}"},
             }
@@ -329,7 +344,7 @@ class Resolver:
                 "served_from": "local-validation", "cache_kind": None,
                 "negative": False, "negative_scope": None,
                 "ttl_original_s": None, "remaining_ms": None, "elapsed_ms": 0.0,
-                "upstream_ms": 0.0, "upstream_count": self.upstream_attempts,
+                "upstream_ms": 0.0, "upstream_count": self.upstream_attempts, "upstream_attempt_id": None,
                 "upstream_invoked": False, "coalesced": False,
                 "error": {"type": "bad_name", "message": "域名不能为空或过长"},
             }
@@ -348,6 +363,10 @@ class Resolver:
             flight = self._flights.get(fkey)
             if flight is None:
                 flight = _Flight()
+                # 在注册 flight 的同一次持锁内分配本笔回源的唯一 id：
+                # 之后加入的等待者即使等待超时，也仍能知道自己在等哪一笔回源
+                self._next_attempt_id += 1
+                flight.attempt_id = self._next_attempt_id
                 self._flights[fkey] = flight
                 leader = True
             else:
@@ -370,11 +389,13 @@ class Resolver:
             }
             self._add_log(name, qtype, "coalesce-wait-timeout",
                           (time.perf_counter() - started) * 1000.0, err["message"])
-            return self._failure_payload(name, qtype, SRC_COALESCED_FAILED, started, err)
+            return self._failure_payload(name, qtype, SRC_COALESCED_FAILED, started, err,
+                                         attempt_id=flight.attempt_id)
 
         if flight.error is not None:
             return self._failure_payload(
-                name, qtype, SRC_COALESCED_FAILED, started, dict(flight.error)
+                name, qtype, SRC_COALESCED_FAILED, started, dict(flight.error),
+                attempt_id=flight.attempt_id,
             )
 
         # leader 已成功并写缓存：重新取条目，给出“合并”视角的剩余时间
@@ -384,8 +405,10 @@ class Resolver:
         if entry is None:
             # 理论上不会发生（成功必写条目）；保守按失败处理以便重试
             err = {"type": "internal", "message": "在途请求完成但缓存条目缺失", "retryable": True}
-            return self._failure_payload(name, qtype, SRC_COALESCED_FAILED, started, err)
-        return self._entry_payload(entry, name, qtype, SRC_COALESCED, started)
+            return self._failure_payload(name, qtype, SRC_COALESCED_FAILED, started, err,
+                                         attempt_id=flight.attempt_id)
+        return self._entry_payload(entry, name, qtype, SRC_COALESCED, started,
+                                   attempt_id=flight.attempt_id)
 
     def _lead_upstream(self, name: str, qtype: str, flight: _Flight,
                        started: float) -> dict[str, Any]:
@@ -393,6 +416,8 @@ class Resolver:
         with self._lock:
             self.upstream_attempts += 1
             attempt_no = self.upstream_attempts
+            # flight.attempt_id 已在注册时分配；此处只确认它仍属于本笔回源
+            attempt_id = flight.attempt_id
 
         try:
             result = query_dns(
@@ -409,7 +434,7 @@ class Resolver:
                           (time.perf_counter() - started) * 1000.0, str(exc))
             return self._failure_payload(
                 name, qtype, SRC_UPSTREAM_FAILED, started, err,
-                upstream_ms=self.timeout * 1000.0,
+                upstream_ms=self.timeout * 1000.0, attempt_id=attempt_id,
             )
         except UpstreamError as exc:
             err = {"type": "upstream_error", "message": str(exc), "retryable": True}
@@ -421,7 +446,8 @@ class Resolver:
             self._add_log(name, qtype, "error",
                           (time.perf_counter() - started) * 1000.0, str(exc))
             return self._failure_payload(
-                name, qtype, SRC_UPSTREAM_FAILED, started, err
+                name, qtype, SRC_UPSTREAM_FAILED, started, err,
+                attempt_id=attempt_id,
             )
         except Exception as exc:  # 防御：任何意外都不能拖垮工作线程
             err = {"type": "internal", "message": f"解析器内部错误: {exc}", "retryable": True}
@@ -432,7 +458,8 @@ class Resolver:
             flight.event.set()
             self._add_log(name, qtype, "internal-error",
                           (time.perf_counter() - started) * 1000.0, str(exc))
-            return self._failure_payload(name, qtype, SRC_UPSTREAM_FAILED, started, err)
+            return self._failure_payload(name, qtype, SRC_UPSTREAM_FAILED, started, err,
+                                         attempt_id=attempt_id)
 
         # 成功拿到 DNS 应答
         entry = self._store_response(name, qtype, result)
@@ -453,7 +480,7 @@ class Resolver:
                           result.elapsed_ms, err["message"])
             return self._failure_payload(
                 name, qtype, SRC_UPSTREAM_FAILED, started, err,
-                upstream_ms=result.elapsed_ms,
+                upstream_ms=result.elapsed_ms, attempt_id=attempt_id,
             )
 
         outcome = {
@@ -465,4 +492,5 @@ class Resolver:
         return self._entry_payload(
             entry, name, qtype, SRC_UPSTREAM, started,
             upstream_ms=result.elapsed_ms, upstream_count=attempt_no,
+            attempt_id=attempt_id,
         )

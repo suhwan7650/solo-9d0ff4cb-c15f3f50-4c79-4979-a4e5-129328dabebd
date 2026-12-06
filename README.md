@@ -33,7 +33,7 @@ web/dns_client.py  ── 真实 DNS 查询报文 (UDP) ──▶  authoritative
 | DNS 客户端 | `web/dns_client.py` | socket + dnslib 编解码真实报文；解析答复与 SOA 负 TTL；超时异常 |
 | 演练页面 | `web/templates/index.html`、`web/static/app.js`、`web/static/styles.css` | 配置编辑器、查询/并发、结果卡倒计时、缓存表、回源日志、五步演练向导、超时演练 |
 | 编排 | `docker-compose.yml`、两个 `Dockerfile`、`requirements.txt` | `docker compose up --build` 一键启动 |
-| 自测 | `tests/selftest.py`、`tests/jsdom_smoke.mjs`、`scripts/run_local.sh` | 50 项端到端断言；jsdom DOM 冒烟；无 Docker 本地启动脚本 |
+| 自测 | `tests/selftest.py`、`tests/jsdom_smoke.mjs`、`tests/jsdom_burst_cross.mjs`、`scripts/run_local.sh` | 61 项端到端断言（含批次统计 T9/T10）；两个 jsdom DOM 冒烟（含两标签页交错）；无 Docker 本地启动脚本 |
 
 ## 缓存语义（与需求逐条对应）
 
@@ -56,7 +56,14 @@ web/dns_client.py  ── 真实 DNS 查询报文 (UDP) ──▶  authoritative
 页面每个查询响应包含：答复（类型/地址/TTL）、`elapsed_ms`（本请求总耗时，
 合并等待者含等待时间）、`upstream_ms`（真实 DNS 往返）、`remaining_ms` 与
 `ttl_original_s`（负/正缓存剩余）、`upstream_count`（进程累计真实回源次数）、
-`upstream_invoked`、`served_from`、`cache_kind`、`negative_scope`。
+`upstream_attempt_id`（本笔真实回源的唯一序号；合并/等待同一回源的请求共享它，
+缓存命中为 `null`）、`upstream_invoked`、`served_from`、`cache_kind`、`negative_scope`。
+
+批次统计（页面并发汇总与 `/api/query/burst` 的 `upstream_delta`）只按
+**本批结果里出现过的 `upstream_attempt_id` 去重**计数：同一笔回源只算一次；在途合并/
+最终超时的回源照算；缓存命中没有 id 不计；其它标签页或批次产生的回源不在本批结果里、
+也不计；`upstream_attempt_id` 是单调序号、与可重置的累计计数无关，因此批次进行中重置
+累计统计也不会改变本批 Δ。
 
 ## 快速开始
 
@@ -128,13 +135,13 @@ bash scripts/run_local.sh
 | `GET`/`PUT` | `/api/source/config` | 读取/更新权威源配置（PUT 透传校验结果） |
 | `GET` | `/api/source/defaults` | 内置示例配置 |
 | `POST` | `/api/query` | `{name, type:"A"\|"AAAA"}` → 完整查询响应 |
-| `POST` | `/api/query/burst` | `{name,type,concurrency}` 服务端线程扇出，返回每条结果与 `upstream_delta` |
+| `POST` | `/api/query/burst` | `{name,type,concurrency}` 服务端线程扇出，返回每条结果、本批去重后的回源 id 集合 `upstream_attempt_ids`、`upstream_count` 与 `upstream_delta`（均等于该集合大小） |
 | `GET` | `/api/cache` | 缓存快照（含 remaining_ms）+ 统计 |
 | `POST` | `/api/cache/clear` | 清空缓存 |
 | `GET` | `/api/stats` | 计数 + 回源日志 |
 | `POST` | `/api/stats/reset` | 重置计数与日志 |
 
-## 自测与实测结果（2026-12-05，本工作沙箱）
+## 自测与实测结果（2026-12-06，本工作沙箱）
 
 环境：当前沙箱本身是容器且**无 docker CLI / 无 `/var/run/docker.sock`**，
 故未能在此执行 `docker compose up`；改用与镜像相同的依赖版本
@@ -144,9 +151,9 @@ bash scripts/run_local.sh
 
 ### 自动化端到端 `tests/selftest.py`（真实 HTTP + 真实 DNS）
 
-- 对 Flask 开发服务器（:8000）：**PASS=50 FAIL=0**（日志 `/tmp/dns-drill/selftest-run1.log`）
-- 对 Gunicorn gthread（:8001，等同容器 CMD）：**PASS=50 FAIL=0**（`selftest-run2-gunicorn.log`）
-- 全部代码定稿、前端忙碌复位修复后，重启最终 Flask 再跑一次：**PASS=50 FAIL=0**（`selftest-run3-final.log`）
+- 对 Flask 开发服务器（:8000）：**PASS=61 FAIL=0**（日志 `/tmp/dns-drill/selftest-final.log`）
+- 对 Gunicorn gthread（:8001，等同容器 CMD）：**PASS=61 FAIL=0**（`selftest-gunicorn.log`）
+- 原 50 项缓存/负缓存/单飞/超时断言全部保留；新增 11 项针对本批并发统计（T9～T10）。
 
 覆盖并实测到的关键数据：
 
@@ -161,16 +168,30 @@ bash scripts/run_local.sh
 | 超时失败/不缓存/可重试 | 权威延迟 3000ms、客户端超时 2.0s：查询在 **2002ms** 返回 `ok=false, error.type=timeout`（墙钟 2005ms）；attempts=1/failures=1；缓存中无该名字；恢复延迟 0 后重试成功 `10.99.0.9`，计数 3 |
 | 超时并发单飞 | 4 并发查询慢名字：全部失败；仅 1 个 leader 回源、3 个 `coalesced` 共享失败；attempts=2、failures=2 |
 | 服务端 burst API | 5 并发 `POST /api/query/burst` → 5 条结果、`upstream_delta=1` |
+| **两批交错（不同名字，延迟 400ms，各 3 并发同时跑）** | A 批 ids `[14]`、Δ=1；B 批 ids `[15]`、Δ=1；id 互不重叠；累计 attempts=2。**两批各自只算自己那笔** |
+| **本批全命中缓存（4 并发，A 已缓存）** | `upstream_delta=0`、`upstream_attempt_ids=[]`、4 条结果全部 `served_from=cache`，不再误报回源 |
+| **一批在途 + 另一批并发完成** | 在途批 Δ=1（`[19]`）；期间完成的缓存批 Δ=0（`[]`），两批互不污染 |
+| **批次进行中重置累计统计** | 重置接口返回 attempts=0（此时 leader 在途）；该批结束后仍 `upstream_delta=1`、ids 只有 `[20]`，重置不影响本批计数 |
+| **超时批次（延迟 3000ms、超时 2s、4 并发）** | 4 条结果均为 `ok=false`；`served_from` 为 1 条 `upstream-failed` + 3 条 `coalesced-failed`，`error.type=timeout`；4 条共享 id `[21]`，Δ=1 |
+| **白盒交错（直接调用 Resolver）** | 两批同时进行并在途中 `reset_stats()`：ids `{1}`/`{2}` 无交集；缓存批 id 全为 `None`；超时批 4 条共享 `{3}`，与 HTTP 层结论一致 |
 | 直连权威端口（绕过 HTTP） | 用 dnslib 客户端直打 `127.0.0.1:5353`：A/AAAA/NXDOMAIN 报文与 SOA `minimum=3` 全部符合预期 |
 | 页面与静态资源 | `/`、`/static/app.js`、`/static/styles.css` 均 200；`node --check app.js` 通过；Jinja 模板独立渲染通过 |
 
-### DOM 级冒烟 `tests/jsdom_smoke.mjs`（jsdom 24 实际执行 app.js，fetch 转发真实后端）
+### DOM 级冒烟
 
-最终轮 **26 项断言全部 PASS、0 页面运行时错误**（`/tmp/dns-drill/jsdom-smoke-final.log`），包括：
-配置表渲染 4 行、健康药丸、单次查询渲染真实地址、3 并发新名字 Δ=1（leader 1/合并 2）、
-并发结束后“处理中”指示正确复位、向导步骤 1→2→3（6 并发 Δ=1，leader 1/合并 5）、
-步骤 4 补地址后仍命中名字级负缓存（实测剩余 5.7s）、步骤 5 倒计时结束自动回源得到
-`10.30.0.21`。
+- `tests/jsdom_smoke.mjs`（jsdom 24 实际执行 app.js，fetch 转发真实后端）：
+  **27 项断言全部 PASS、0 页面运行时错误**（`/tmp/dns-drill/jsdom-smoke-final4.log`）。
+  该脚本第一步硬编码断言默认源有 4 行记录；如果先跑过会改写源配置的测试脚本，
+  需以默认配置重启权威源后再跑（属测试隔离问题，不是本次改动引入的缺陷）。
+- 新增 `tests/jsdom_burst_cross.mjs`（三个独立 DOM 实例模拟“两个标签页 + 一个全缓存页”，
+  真实点击并发按钮、fetch 转发真实后端）：**10 项全部 PASS**（Flask :8000 与
+  gunicorn :8001 各跑一轮）。验证点：
+  ① 两个标签页同时并发不同名字时，各自汇总都是“本批回源 Δ = 1”并给出单飞结论，
+  互不把对方回源算进来；② 每个明细行都显示查询来源徽章；
+  ③ 汇总列出本批唯一回源 id（实测两页分别为 `#25` / `#26`，互不相同）；
+  ④ 全命中缓存批次显示“Δ = 0 · 全部命中缓存，本批零回源”。
+  运行：`SMOKE_BASE=http://127.0.0.1:8000 node tests/jsdom_burst_cross.mjs`
+  （jsdom 24 装在 `/tmp/jsdom-smoke`，可用 `JSDOM_PATH` 指定）。
 
 权威源与 Web 日志（`/tmp/dns-drill/auth.log`、`web.log`、`gunicorn.log`）显示每次回源的
 真实 DNS Request/Reply 与配置更新，测试全程无 traceback（超时后权威源在延迟结束时
@@ -178,20 +199,53 @@ bash scripts/run_local.sh
 
 ## 核对改动
 
-- 新增文件（`git status` 中为未跟踪，未执行 commit——按约定等用户明确要求再提交）：
-  `docker-compose.yml`、`.gitignore`、`authoritative/`（Dockerfile、requirements、dns_authoritative.py、.dockerignore）、
-  `web/`（Dockerfile、requirements、app.py、resolver.py、dns_client.py、.dockerignore、templates/index.html、static/app.js、static/styles.css）、
-  `tests/selftest.py`、`tests/jsdom_smoke.mjs`、`scripts/run_local.sh`、本 README。
-- 已做核对：全部 Python 文件 `py_compile` 通过；`app.js` 与冒烟脚本 `node --check` 通过；
-  compose YAML 解析通过；Jinja 模板渲染通过；上述两套自测与 DOM 冒烟全绿。
-- 本地自测产生的 `.pylibs/`、`.home/`、`__pycache__/` 均已在 `.gitignore` 忽略。
+本次修复（2026-12-06，针对“两标签页并发时批次汇总串味 / 全等待时误报全命中缓存”）：
+
+- `web/resolver.py`
+  - `_Flight` 新增 `attempt_id`：注册 flight 时在同一把锁内分配一个**单调递增**的
+    回源序号（`_next_attempt_id`），leader 与所有合并/等待该 flight 的请求共享该 id。
+  - `_entry_payload` / `_failure_payload` 新增响应字段 `upstream_attempt_id`：
+    leader 成功、leader 超时/错误、合并成功、合并失败、合并等待超时都会带；
+    缓存命中与本地校验为 `null`。`upstream_count` 仍是累计计数，语义不变。
+  - 序号独立于 `upstream_attempts`，`reset_stats()` 不清空、也不复用，因此
+    途中重置累计统计不影响“本批用了哪些回源”的判定。
+- `web/app.py`
+  - 新增 `_batch_upstream_ids(results)`：取本批结果里所有非空 `upstream_attempt_id`
+    去重（集合）。
+  - `/api/query/burst` 不再用 `before/after` 累计计数差值（该差值会被并发批次与
+    途中重置污染），改为 `upstream_delta = len(去重 id 集合)`，并额外返回
+    `upstream_attempt_ids` 与 `upstream_count`；`upstream_attempts_after` 仅作展示。
+- `web/static/app.js`
+  - `runBurst` 删除“先取 before、用 max(upstream_count)-before 估算”的逻辑，
+    改为 `batchAttemptIds(results)`（按 `upstream_attempt_id` 去重）得到本批 Δ；
+    全部命中缓存时 Δ=0 并明确显示“全部命中缓存，本批零回源”，不再因累计计数
+    高于 before 而误报。
+  - 明细表每行保留查询来源徽章；失败行同时显示错误类型与错误消息。
+  - 汇总追加“本批回源 id：…”便于核对去重结果；单飞结论仍要求 Δ=1、无失败。
+- `tests/selftest.py` 新增 T9（两批交错、全缓存批、在途交错、途中重置）与
+  T10（超时批次 Δ 与来源/错误），原 50 项断言保留，共 61 项。
+- 新增 `tests/jsdom_burst_cross.mjs`：三个独立 jsdom 页面模拟两标签页并发、
+  全缓存批次，断言两个页面各自 Δ=1、id 互异、来源徽章与缓存零回源提示。
+- `README.md`：补充 `upstream_attempt_id`、批次统计语义与本次实测结果。
+
+文件状态与核对：
+
+- 本仓库基线提交把全部源码列为“删除/未跟踪”（任务环境归档方式），本次只修改
+  `web/`、`tests/`、`README.md` 中的上述文件，未执行 commit（按约定等用户明确要求）。
+- 已做核对：全部 Python 文件 `py_compile` 通过；`app.js`、两个 jsdom 脚本
+  `node --check` 通过；`docker-compose.yml` 用 PyYAML 解析并核对 services/端口/健康检查
+  结构通过；Jinja 模板可渲染；selftest 61 项在 Flask 与 gunicorn 上均全绿；
+  两个 DOM 冒烟脚本全绿。
+- `.pylibs/`、`.home/`、`__pycache__/`、`/tmp/jsdom-smoke` 为本地自测产物，已在
+  `.gitignore` 忽略（后两者在仓库外）。
 
 ## 余项与限制
 
-1. **未在本沙箱实际 `docker compose up`**：环境无 Docker CLI/daemon/socket（任务环境本身是
-   容器）。Compose 与 Dockerfile 仅做了 YAML/语法核对，运行时行为由等价的本地进程与
-   相同 gunicorn 命令+两套 50 项自测覆盖。在装有 Docker 的主机上执行
-   `docker compose up --build` 即可；首次构建需联网拉 `python:3.12-slim` 与 PyPI 依赖。
+1. **未在本沙箱实际 `docker compose up`**：环境无 Docker CLI/daemon/socket（任务环境
+   本身是容器，`docker` 命令不存在）。Compose 与 Dockerfile 仅做了 YAML/语法核对，
+   运行时行为由等价的本地进程与相同 gunicorn 命令 + 61 项自测覆盖。在装有 Docker 的
+   主机上执行 `docker compose up --build` 即可；首次构建需联网拉 `python:3.12-slim`
+   与 PyPI 依赖。
 2. jsdom 是 DOM 模拟而非真实浏览器内核；它真实执行了前端脚本与点击/fetch 链路且无报错，
    但建议在真实浏览器中再点一遍五步向导做最终目视确认（页面为纯原生 JS，无构建步骤）。
 3. 缓存与单飞是**单进程内存态**：Compose 刻意固定 `web` 单 worker；若改为多 worker/多副本，
@@ -202,3 +256,8 @@ bash scripts/run_local.sh
    且 Compose 中 8081 仅发布到 `127.0.0.1`；请勿把该演练服务暴露到不可信网络。
 6. 测试用例中的域名带时间戳后缀以避免重复运行互相干扰；页面向导使用固定的
    `device.lan` 等名字，重复演练时可用“清空缓存”或重新执行步骤 1 复位。
+7. `tests/jsdom_smoke.mjs` 第一步硬编码“默认源 4 行记录”，跑完会改写源配置；再次运行
+   前需以默认配置重启权威源（或先跑该脚本再跑其它会改源的脚本）。这是既有测试隔离
+   问题，本次未改动该断言（改动范围仅限批次统计）。
+8. `upstream_attempt_id` 是进程内单调序号，会随进程重启归零；它只用于同一响应对内
+   的去重与展示，不跨进程/重启持久化。

@@ -93,6 +93,19 @@ def parallel_queries(name: str, qtype: str, n: int, barrier: threading.Barrier |
         return list(pool.map(one, range(n)))
 
 
+def wait_stat(pred, deadline_s: float = 10.0, interval: float = 0.05) -> bool:
+    """轮询 /api/stats，直到 pred(stats) 为真或超时。"""
+    t0 = time.time()
+    while time.time() - t0 < deadline_s:
+        try:
+            if pred(stats()):
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+        time.sleep(interval)
+    return False
+
+
 def wait_health(deadline_s: float = 40.0) -> None:
     t0 = time.time()
     last = ""
@@ -124,6 +137,12 @@ def main() -> int:
     to = f"to-{run}.lan"
     to_burst = f"toburst-{run}.lan"
     api_burst = f"apiburst-{run}.lan"
+    mix_a = f"mix-a-{run}.lan"
+    mix_b = f"mix-b-{run}.lan"
+    reset_inflight = f"resetinflight-{run}.lan"
+    reset_during = f"resetduring-{run}.lan"
+    cache_two = f"cachetwo-{run}.lan"
+    timeout_burst = f"timeoutburst-{run}.lan"
     direct = f"direct-{run}.lan"
     direct_miss = f"directmiss-{run}.lan"
 
@@ -135,6 +154,10 @@ def main() -> int:
             to: {"A": ["10.99.0.9"], "AAAA": []},
             to_burst: {"A": ["10.99.0.10"], "AAAA": []},
             api_burst: {"A": ["10.80.0.41"], "AAAA": []},
+            mix_a: {"A": ["10.81.0.51"], "AAAA": []},
+            mix_b: {"A": ["10.82.0.61"], "AAAA": []},
+            cache_two: {"A": ["10.83.0.71"], "AAAA": ["fd00:83::71"]},
+            timeout_burst: {"A": ["10.99.0.11"], "AAAA": []},
             direct: {"A": ["10.88.0.1"], "AAAA": ["fd00:88::1"]},
         }
 
@@ -367,6 +390,114 @@ def main() -> int:
     check("重置统计接口归零", st == 200 and reset.get("stats", {}).get("upstream_attempts") == 0)
     st, h = http("GET", "/api/health")
     check("health 仍报告权威控制可达", st == 200 and h.get("auth_ctrl_reachable") is True)
+
+    # ---------- T9 并发批次交错：两个标签页同时跑，各自只算本批回源 ----------
+    print("\n[T9] 两批并发交错（不同名字）+ 本批未用过的回源不计")
+    cfg_slow400 = dict(base_cfg)
+    cfg_slow400["delay_ms"] = 400
+    put_config(cfg_slow400)
+    http("POST", "/api/cache/clear")
+    http("POST", "/api/stats/reset")
+
+    def server_burst(bname, bn):
+        st_, b = http("POST", "/api/query/burst",
+                      {"name": bname, "type": "A", "concurrency": bn}, timeout=30)
+        return st_, b
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fut_a = pool.submit(server_burst, mix_a, 3)
+        fut_b = pool.submit(server_burst, mix_b, 3)
+        st_a, burst_a = fut_a.result()
+        st_b, burst_b = fut_b.result()
+    ids_a, ids_b = burst_a.get("upstream_attempt_ids", []), burst_b.get("upstream_attempt_ids", [])
+    check("两批各自 upstream_delta=1（互不把对方回源算进来）",
+          st_a == 200 and st_b == 200
+          and burst_a.get("upstream_delta") == 1 and burst_b.get("upstream_delta") == 1
+          and burst_a.get("upstream_count") == 1 and burst_b.get("upstream_count") == 1,
+          f"delta_a={burst_a.get('upstream_delta')} ids_a={ids_a} "
+          f"delta_b={burst_b.get('upstream_delta')} ids_b={ids_b} stats={burst_a.get('stats')}")
+    check("两批的回源 id 互不重叠",
+          len(ids_a) == 1 and len(ids_b) == 1 and ids_a != ids_b,
+          f"ids_a={ids_a} ids_b={ids_b}")
+    stt = stats()
+    check("两批合计只产生 2 笔真实回源（累计计数与批次 id 一致）",
+          stt["upstream_attempts"] == 2, f"stats={stt}")
+
+    print("  [T9b] 全部命中缓存 -> 本批 Δ=0，为零回源")
+    q(cache_two, "A")
+    q(cache_two, "AAAA")
+    st_all, burst_cached = server_burst(cache_two, 4)  # A 类型已缓存
+    check("缓存批次 Δ=0，且结果里没有任何回源 id",
+          st_all == 200 and burst_cached.get("upstream_delta") == 0
+          and burst_cached.get("upstream_attempt_ids") == []
+          and all(r.get("served_from") == "cache" for r in burst_cached.get("results", [])),
+          f"delta={burst_cached.get('upstream_delta')} ids={burst_cached.get('upstream_attempt_ids')}")
+
+    print("  [T9c] 在途期间另一批完成 -> 在途批次仍只算自己那笔，且计入")
+    http("POST", "/api/cache/clear")
+    http("POST", "/api/stats/reset")
+    put_config(cfg_slow400)  # 延迟 400ms，确保第一批在途时间足够长
+    q(mix_a, "A")  # 预热：另一批将全部命中缓存
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fut_lead = pool.submit(server_burst, reset_inflight, 3)
+        time.sleep(0.15)  # 第一批已在途（DNS 延迟 400ms）
+        fut_other = pool.submit(server_burst, mix_a, 3)  # mix_a 已缓存 -> 零回源
+        _, burst_other = fut_other.result()
+        _, burst_lead = fut_lead.result()
+    check("在途批次 Δ=1 且回源 id 只有自己的那笔",
+          burst_lead.get("upstream_delta") == 1
+          and len(burst_lead.get("upstream_attempt_ids", [])) == 1
+          and burst_lead.get("upstream_count") == 1,
+          f"lead={burst_lead.get('upstream_attempt_ids')} delta={burst_lead.get('upstream_delta')}")
+    check("同时完成的另一批（全命中缓存）Δ=0，未被计入",
+          burst_other.get("upstream_delta") == 0
+          and burst_other.get("upstream_attempt_ids") == [],
+          f"other={burst_other.get('upstream_attempt_ids')} delta={burst_other.get('upstream_delta')}")
+
+    print("  [T9d] 批次进行中重置累计统计：本批 Δ 不变")
+    http("POST", "/api/cache/clear")
+    http("POST", "/api/stats/reset")
+    put_config(cfg_slow400)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fut_burst = pool.submit(server_burst, reset_during, 4)
+        time.sleep(0.15)  # leader 已在途（400ms 延迟）
+        st, reset_mid = http("POST", "/api/stats/reset")
+        _, reset_burst = fut_burst.result()
+    check("途中重置确实生效（累计计数已归零或仅剩重置前值）",
+          st == 200 and reset_mid.get("stats", {}).get("upstream_attempts") == 0,
+          f"reset_mid={reset_mid.get('stats')}")
+    check("途中重置后本批仍按回源 id 统计 Δ=1",
+          reset_burst.get("upstream_delta") == 1
+          and len(reset_burst.get("upstream_attempt_ids", [])) == 1
+          and reset_burst.get("upstream_count") == 1,
+          f"delta={reset_burst.get('upstream_delta')} ids={reset_burst.get('upstream_attempt_ids')}")
+
+    # ---------- T10 超时批次的 Δ 也照算；每笔结果仍带来源与错误 ----------
+    print("\n[T10] 超时与在途的批次回源照算，结果保留来源/错误")
+    cfg_slow3000 = dict(base_cfg)
+    cfg_slow3000["delay_ms"] = 3000
+    put_config(cfg_slow3000)
+    http("POST", "/api/cache/clear")
+    http("POST", "/api/stats/reset")
+    _st, burst_to = http("POST", "/api/query/burst",
+                         {"name": timeout_burst, "type": "A", "concurrency": 4}, timeout=30)
+    check("超时批次 4 条全部失败且仍带 served_from/error",
+          all(r.get("ok") is False and (r.get("error") or {}).get("type") == "timeout"
+              and r.get("served_from") == "upstream-failed" for r in burst_to.get("results", []))
+          or all((r.get("served_from") in ("upstream-failed", "coalesced-failed"))
+                 and r.get("error") for r in burst_to.get("results", [])),
+          json.dumps([(r.get("served_from"), (r.get("error") or {}).get("type"))
+                      for r in burst_to.get("results", [])], ensure_ascii=False))
+    check("超时批次 Δ=1（1 笔在途/最终超时的回源，仍算 1 次）",
+          burst_to.get("upstream_delta") == 1
+          and len(burst_to.get("upstream_attempt_ids", [])) == 1,
+          f"delta={burst_to.get('upstream_delta')} ids={burst_to.get('upstream_attempt_ids')}")
+    check("leader 与合并等待者共享同一笔回源 id",
+          {r.get("upstream_attempt_id") for r in burst_to.get("results", [])} ==
+          set(burst_to.get("upstream_attempt_ids", []))
+          and sum(1 for r in burst_to.get("results", []) if r.get("upstream_invoked")) == 1,
+          json.dumps([r.get("upstream_attempt_id") for r in burst_to.get("results", [])]))
+    put_config(cfg0)
 
     # ---------- T8 绕过 HTTP，直连权威 DNS 端口验证真实报文 ----------
     print("\n[T8] 直连权威 DNS 端口的真实 DNS 报文检查")

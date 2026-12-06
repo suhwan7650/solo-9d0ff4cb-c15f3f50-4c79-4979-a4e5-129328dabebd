@@ -132,6 +132,24 @@ def api_query():
     return jsonify(resolver.resolve(str(name), str(qtype)))
 
 
+def _batch_upstream_ids(results: list[dict]) -> list[int]:
+    """本批结果实际用到的不同回源。
+
+    每笔真实回源（leader 发起的那次 DNS）在响应里都有唯一的
+    upstream_attempt_id；合并/等待该回源的请求拿到同一个 id。
+    按 id 去重后只统计本批结果携带的 id：
+      * 缓存命中、以及本批没用过的并发批次回源，没有 id 或 id 不在本批结果里 -> 不计；
+      * 在途/最终超时的回源也会带 id（leader 与等待者都有）-> 照算；
+      * 同一笔回源被多个并发请求复用 -> 只算一次；
+      * id 是单调序号，与可被重置的累计计数无关 -> 途中重置统计不影响本批。
+    """
+    return sorted({
+        r["upstream_attempt_id"]
+        for r in results
+        if isinstance(r.get("upstream_attempt_id"), int)
+    })
+
+
 @app.post("/api/query/burst")
 def api_query_burst():
     """服务端并发扇出（便于 API 自测；页面默认用浏览器并发 fetch）。"""
@@ -144,18 +162,20 @@ def api_query_burst():
         return jsonify({"error": "concurrency 必须是整数"}), 400
     n = max(1, min(n, 32))
 
-    before = resolver.stats()["upstream_attempts"]
     with ThreadPoolExecutor(max_workers=n, thread_name_prefix="burst") as pool:
         results = list(pool.map(lambda _i: resolver.resolve(name, qtype), range(n)))
+    ids = _batch_upstream_ids(results)
     after = resolver.stats()
     return jsonify({
         "name": name,
         "qtype": qtype.upper(),
         "concurrency": n,
         "results": results,
-        "upstream_attempts_before": before,
+        # 累计计数仅供展示；upstream_delta 只按本批结果里的回源 id 去重统计
         "upstream_attempts_after": after["upstream_attempts"],
-        "upstream_delta": after["upstream_attempts"] - before,
+        "upstream_attempt_ids": ids,
+        "upstream_count": len(ids),
+        "upstream_delta": len(ids),
         "stats": after,
     })
 
